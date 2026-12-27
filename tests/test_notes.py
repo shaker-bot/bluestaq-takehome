@@ -1,3 +1,6 @@
+import base64
+import json
+
 import pytest
 
 
@@ -265,3 +268,10 @@ def test_invalid_cursor_and_limit(client, make_user):
     assert client.get("/notes", params={"cursor": "garbage!"}, headers=alice).status_code == 400
     assert client.get("/notes", params={"limit": 0}, headers=alice).status_code == 422
     assert client.get("/notes", params={"limit": 101}, headers=alice).status_code == 422
+
+
+def test_cursor_without_timezone_is_rejected(client, make_user):
+    alice = make_user("alice")
+    raw = json.dumps({"u": "2024-01-01T00:00:00", "i": "x"})
+    cursor = base64.urlsafe_b64encode(raw.encode()).decode()
+    assert client.get("/notes", params={"cursor": cursor}, headers=alice).status_code == 400
