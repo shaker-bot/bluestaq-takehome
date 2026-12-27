@@ -1,5 +1,6 @@
 from fastapi import APIRouter, HTTPException, Response, status
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, or_, select
+from sqlalchemy.orm import aliased
 
 from notes_service.auth import CurrentUser, DBSession
 from notes_service.models import Membership, Role, Team, User
@@ -75,14 +76,26 @@ def remove_member(team_id: str, user_id: str, user: CurrentUser, session: DBSess
     target = session.get(Membership, (team_id, user_id))
     if target is None:
         raise not_found("Member")
-    if target.role == Role.ADMIN:
-        admins = session.scalar(
-            select(func.count())
-            .select_from(Membership)
-            .where(Membership.team_id == team_id, Membership.role == Role.ADMIN)
-        )
-        if admins == 1:
-            raise HTTPException(status.HTTP_409_CONFLICT, "A team must keep at least one admin")
-    session.delete(target)
+    # Check-and-delete in one statement, so two admins leaving at the same moment can't
+    # both pass a "there is another admin" check and leave the team with none. SQLite runs
+    # the statement under its write lock; the row lock on the team serializes it elsewhere.
+    session.execute(select(Team.id).where(Team.id == team_id).with_for_update())
+    other = aliased(Membership)
+    admin_count = (
+        select(func.count())
+        .select_from(other)
+        .where(other.team_id == team_id, other.role == Role.ADMIN)
+        .scalar_subquery()
+    )
+    stmt = delete(Membership).where(
+        Membership.team_id == team_id,
+        Membership.user_id == user_id,
+        or_(Membership.role != Role.ADMIN, admin_count > 1),
+    )
+    if session.execute(stmt.execution_options(synchronize_session=False)).rowcount == 0:
+        session.rollback()
+        if session.get(Membership, (team_id, user_id), populate_existing=True) is None:
+            raise not_found("Member")
+        raise HTTPException(status.HTTP_409_CONFLICT, "A team must keep at least one admin")
     session.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
