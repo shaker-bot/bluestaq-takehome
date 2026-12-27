@@ -65,7 +65,10 @@ def encode_cursor(note: Note) -> str:
 def decode_cursor(cursor: str) -> tuple[datetime, str]:
     try:
         data = json.loads(base64.urlsafe_b64decode(cursor.encode()))
-        return datetime.fromisoformat(data["u"]), str(data["i"])
+        updated_at = datetime.fromisoformat(data["u"])
+        if updated_at.tzinfo is None:
+            raise ValueError("cursor timestamp has no timezone")
+        return updated_at, str(data["i"])
     except (binascii.Error, ValueError, KeyError, TypeError) as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid cursor") from exc
 
