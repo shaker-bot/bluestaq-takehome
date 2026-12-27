@@ -40,7 +40,9 @@ def parse_if_match(value: str | None) -> int | None:
     if value == "*":
         return None
     value = value.removeprefix("W/").strip('"')
-    if not value.isdigit():
+    # Versions are 64-bit integers; anything longer can't be a real ETag and would
+    # overflow when bound. isascii() keeps out digits like "²" that int() rejects.
+    if not (value.isascii() and value.isdigit() and len(value) <= 18):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, 'If-Match must be a note ETag, e.g. "3"')
     return int(value)
 

@@ -109,6 +109,10 @@ def test_malformed_if_match(client, make_user):
     alice = make_user("alice")
     note = create_note(client, alice)
     assert patch(client, alice, note, etag='"abc"', body="x").status_code == 400
+    oversized = '"' + "9" * 30 + '"'
+    assert patch(client, alice, note, etag=oversized, body="x").status_code == 400
+    r = client.delete(f"/notes/{note['id']}", headers={**alice, "If-Match": oversized})
+    assert r.status_code == 400
 
 
 def test_conditional_delete(client, make_user):
