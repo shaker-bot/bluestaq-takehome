@@ -24,7 +24,7 @@ Interactive API docs (OpenAPI / Swagger UI) are at <http://127.0.0.1:8765/docs>.
 Tables are created on startup, so no separate migration step is needed.
 
 ```bash
-uv run pytest           # 37 tests, about 2 seconds
+uv run pytest           # 39 tests, about 3 seconds
 uv run ruff check . && uv run ruff format --check .
 ```
 
@@ -94,9 +94,9 @@ notes        (id, owner_id → users, team_id → teams NULLABLE, title, body,
 ```
 
 IDs are random UUIDs, so they don't reveal how many notes or teams exist and can't be guessed
-sequentially. Notes have composite indexes on `(owner_id, updated_at, id)` and `(team_id, updated_at, id)`. Together these serve both halves of the "notes I can see" query in the list's sort order.
+sequentially. Notes have composite indexes on `(owner_id, updated_at, id)` and `(team_id, updated_at, id)`. Each one finds its half of the "notes I can see" query (mine, and my teams'). The two halves are then merged and sorted, which is the first thing I'd rework; see the end of this document.
 
-## Design choices I spent the most time on
+## The three design decisions I spent the most time on
 
 ### 1. Sharing model: one owner, optionally shared with one team
 
@@ -129,7 +129,7 @@ Shared notes are edited by several people, so lost updates are the main correctn
 
 Two details matter:
 
-- **The check is atomic.** The handler doesn't read the version in Python and then write, because two concurrent requests could both pass that check. It issues a single `UPDATE … SET version = version + 1 WHERE id = ? AND version = ?`, and zero affected rows means 412. [`test_concurrency.py`](tests/test_concurrency.py) fires eight simultaneous writers carrying the same ETag at a file-backed database and asserts that exactly one wins. I confirmed that this test **fails** against a naive read-then-write implementation.
+- **The check is atomic.** The handler doesn't read the version in Python and then write, because two concurrent requests could both pass that check. It issues a single `UPDATE … SET version = version + 1 WHERE id = ? AND version = ?`, and zero affected rows means 412. [`test_concurrency.py`](tests/test_concurrency.py) fires eight simultaneous writers carrying the same ETag at a file-backed database and asserts that exactly one wins. I confirmed that this test **fails** against a naive read-then-write implementation. The same rule protects team membership: "a team must keep one admin" is checked and applied in one conditional `DELETE`, with its own two-admins-leave-at-once test.
 - **`If-Match` is required on PATCH (428 if missing).** If it were optional, the safe path would be opt-in, and most clients would skip it. A client that really wants to overwrite must say so explicitly with `If-Match: *`. On `DELETE` the header is optional, which is a deliberate concession to simple clients. It is enforced when sent.
 
 ### 3. Listing: keyset pagination over "everything I can see", plus search
@@ -137,7 +137,9 @@ Two details matter:
 The main read is "show me my notes", meaning my private notes plus my teams' notes, most recently updated first. I used **keyset (cursor) pagination** on `(updated_at, id)` instead of `OFFSET`:
 
 - It doesn't skip or duplicate rows when new notes are inserted while someone is paging.
-- Its cost stays constant per page, whereas `OFFSET` has to scan all the earlier rows.
+- A page deep in the list costs the same as the first page, whereas `OFFSET` has to walk past all the earlier rows.
+
+One honest limit: because visibility is "mine OR my teams'", the database currently collects every visible note and sorts them before taking a page. Paging is stable and correct, but each page costs in proportion to how many notes you can see. The fix is listed under "with more time".
 
 The cursor is opaque (base64 JSON), so the encoding can change without breaking clients. `id` is the tie-breaker, so ordering is total even when timestamps collide. One known tradeoff: sorting by *updated* time means that a note edited mid-pagination jumps to the front. A client already partway through will miss it in that pass. I chose "recently updated first" because it matches what a notes user expects, and accepted this edge case. Sorting by `created_at` would remove the edge case but give a less useful default.
 
@@ -147,27 +149,31 @@ Search is a case-insensitive substring match on title and body. User input is es
 
 - **Auth is a stand-in.** `POST /users` issues a random 256-bit bearer token, and only its SHA-256 hash is stored. A fast hash is fine for high-entropy random tokens, unlike passwords. This keeps the service runnable and testable without an identity provider. In production I would delegate to the company's SSO or OIDC and validate JWTs. Nothing outside [`auth.py`](src/notes_service/auth.py) would need to change, because everything else depends only on `CurrentUser`.
 - **SQLite with SQLAlchemy.** There is nothing to install, and reviewers can run it immediately. The data is relational, with memberships and joins for visibility. The code avoids SQLite-specific SQL, so pointing `DATABASE_URL` at Postgres is the intended production path. Timestamps go through a small `UTCDateTime` type, so the API always returns timezone-aware UTC even though SQLite has no such column type.
-- **Validation at the edge.** Pydantic enforces lengths: titles are 1–200 characters after trimming, and bodies are at most 100 KB. An explicit `null` for `title` or `body` in a PATCH returns 422. `team_id: null` is meaningful: it unshares the note.
+- **Validation at the edge.** Pydantic enforces lengths: titles are 1–200 characters after trimming, and bodies are at most 100,000 characters. An explicit `null` for `title` or `body` in a PATCH returns 422. `team_id: null` is meaningful: it unshares the note.
 
-## What I'd change, add, or stop doing with more time
+## If I had more time: what I'd change and improve
 
-**Stop doing**
-- **Creating tables at startup.** It's fine for a demo, but it can't evolve a schema. I'd add Alembic migrations.
-- **Returning full note bodies in list responses.** Lists should return a title and a snippet, and the full body should come from `GET /notes/{id}`.
-- **`LIKE '%term%'` search.** It's a full scan and doesn't rank results. I'd use Postgres full-text search (`tsvector` with a GIN index) or SQLite FTS5, with relevance ranking.
-- **Letting anyone self-register and mint a token.** Real identity would come from SSO.
+**Change first** (these are the limits of the current design, in the order they would bite)
+- **Search.** `LIKE '%term%'` scans every visible note and doesn't rank results. I'd use Postgres full-text search (`tsvector` with a GIN index) or SQLite FTS5, with relevance ranking.
+- **The list query.** Rewrite it as a `UNION ALL` of "my notes" and "my teams' notes", each ordered and limited by its own index, so a page no longer sorts everything the caller can see.
+- **List payloads.** Lists should return a title and a snippet, with the full body from `GET /notes/{id}`.
+- **Postgres in production.** SQLite is one file with one writer and no replication. The code is written to be portable, but the suite has only ever run on SQLite, so the first step is running it against Postgres in CI. I already know of two differences to handle: Postgres rejects NUL characters in text, and case-insensitive matching follows its collation rather than ASCII.
+- **Schema migrations.** Tables are created at startup, which can't evolve a schema. I'd add Alembic.
+- **Real identity.** Anyone can self-register any email and the token never expires. I'd delegate to SSO or OIDC, and until then add token expiry, rotation and revocation.
+
+**Tighten** (correctness edges I know about and haven't closed)
+- **Re-check access inside the write.** `PATCH` and `DELETE` confirm the caller can see the note, then write by ID. Someone removed from a team mid-request can still land one edit. The visibility clause belongs in the `UPDATE` and `DELETE` themselves.
+- **Lean on the unique constraints.** Registration and add-member check for a duplicate and then insert. Two simultaneous requests would hit the constraint and surface as a 500 instead of a 409.
+- **Stricter `If-Match` parsing.** It accepts weak and unquoted ETags and rejects a valid list of them; RFC 9110 says otherwise on both counts.
+- **Require `If-Match` on `DELETE`** once deletes are recoverable.
 
 **Add**
-- **Revision history and soft delete (trash).** Every write already bumps `version`, so storing each revision in a `note_revisions` table is a small step. That enables "see what changed", restoring old versions, and undoing accidental deletes. I'd also let members delete, since it would no longer be irreversible.
-- **Token lifecycle:** expiry, rotation and revocation.
+- **Revision history and soft delete (trash).** Every write already bumps `version`, so storing each revision in a `note_revisions` table is a small step. That enables "see what changed", restoring old versions, and undoing accidental deletes. I'd then let members delete, since it would no longer be irreversible.
 - **Team management gaps:** changing a member's role, renaming a team, deleting a team (shared notes would revert to private, which the foreign key already does with `ON DELETE SET NULL`), and inviting people who haven't signed up yet.
+- **Sharing with more than one team,** if real usage shows the one-team limit hurting. The visibility predicate in `permissions.py` is the single place that would change for reads.
 - **Tags and pinning,** plus filtering by owner and by "private only".
 - **Operational basics:** structured logging, request IDs, metrics, rate limiting, a Dockerfile and CI running the tests and ruff.
 - **Real-time collaboration,** if teams edit the same note simultaneously often enough that 412-and-retry becomes painful. I'd move to CRDT-based sync (for example Yjs) over WebSockets, keeping this API for everything else.
-
-**Change**
-- **Postgres in production**, with the test suite run against it as well as SQLite.
-- **Consider per-note sharing with multiple teams** if real usage shows the one-team limit hurting. The visibility predicate in `permissions.py` is the single place that would need to change for reads.
 
 ## Project layout
 
